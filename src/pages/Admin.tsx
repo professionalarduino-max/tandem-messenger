@@ -8,23 +8,35 @@ import { getAdminStats } from '../lib/api/profiles'
 import {
   addBadWord,
   banIp,
+  getAdminLog,
   getAdminModeration,
   getIpBans,
   getProfanity,
+  getReports,
   pinConversationForAll,
   removeBadWord,
   resetStrikes,
+  resolveReport,
   setBan,
   setMute,
   strikeHint,
   unbanIp,
 } from '../lib/api/moderation'
 import { adminBots, adminSetBotEnabled } from '../lib/api/bots'
+import { actionLook, reasonLabel } from '../lib/audit'
 import { chatWords, isChannel } from '../lib/chat'
 import { humanSize } from '../lib/image'
 import { fullDateTime, lastSeenLabel, plural, pluralWord, timeShort, untilLabel } from '../lib/format'
 import { APP_NAME } from '../config'
-import type { AdminBot, AdminModeration, AdminStats, IpBan, Profanity } from '../types/db'
+import type {
+  AdminBot,
+  AdminLogEntry,
+  AdminModeration,
+  AdminStats,
+  IpBan,
+  Profanity,
+  ReportRow,
+} from '../types/db'
 
 /** Панель главного админа: кто пользуется мессенджером и что в нём происходит. */
 export default function Admin() {
@@ -36,24 +48,30 @@ export default function Admin() {
   const [bans, setBans] = useState<IpBan[]>([])
   const [prof, setProf] = useState<Profanity | null>(null)
   const [bots, setBots] = useState<AdminBot[]>([])
+  const [reports, setReports] = useState<ReportRow[]>([])
+  const [log, setLog] = useState<AdminLogEntry[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   const load = useCallback(async () => {
     setBusy(true)
     try {
-      const [s, m, b, p, bt] = await Promise.all([
+      const [s, m, b, p, bt, rep, lg] = await Promise.all([
         getAdminStats(),
         getAdminModeration(),
         getIpBans(),
         getProfanity(),
         adminBots(),
+        getReports(true),
+        getAdminLog(80),
       ])
       setStats(s)
       setMod(m)
       setBans(b)
       setProf(p)
       setBots(bt)
+      setReports(rep)
+      setLog(lg)
       setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -247,6 +265,20 @@ export default function Admin() {
                 )}
               </>
             )}
+          </Panel>
+
+          {/* ===== Жалобы ===== */}
+          <Panel
+            title={reports.length ? `Жалобы · ${reports.length}` : 'Жалобы'}
+            icon="shield"
+            tone={reports.length ? '#f85149' : undefined}
+          >
+            <Reports list={reports} onChange={load} onOpen={openProfile} onGo={(c) => nav(`/c/${c}`)} />
+          </Panel>
+
+          {/* ===== Журнал действий ===== */}
+          <Panel title="Журнал действий" icon="clock">
+            <AuditLog list={log} onOpen={openProfile} />
           </Panel>
 
           {/* ===== Блокировки по IP ===== */}
@@ -458,6 +490,164 @@ function Bots({
   )
 }
 
+/** Жалобы: одна карточка — одно сообщение, даже если на него пожаловались впятером. */
+function Reports({
+  list,
+  onChange,
+  onOpen,
+  onGo,
+}: {
+  list: ReportRow[]
+  onChange: () => Promise<void>
+  onOpen: (id: string) => void
+  onGo: (conversationId: string) => void
+}) {
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  async function act(messageId: string, remove: boolean) {
+    setBusy(messageId)
+    setError(null)
+    try {
+      await resolveReport(messageId, remove)
+      await onChange()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  if (list.length === 0) {
+    return <Empty>Жалоб нет. Кнопка «Пожаловаться» есть у каждого под чужим сообщением.</Empty>
+  }
+
+  return (
+    <>
+      {error && <p className="mb-2 text-sm text-red-300">{error}</p>}
+      {list.map((r) => (
+        <div key={r.message_id} className="border-t border-[#1c2430] py-3 first:border-0">
+          <div className="flex items-start gap-3">
+            {r.author && (
+              <button onClick={() => onOpen(r.author!.id)} title="Открыть профиль" className="shrink-0">
+                <Avatar
+                  name={r.author.display_name ?? r.author.username}
+                  seed={r.author.id}
+                  url={r.author.avatar_url ?? null}
+                  size={32}
+                />
+              </button>
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-x-2 text-sm">
+                <button
+                  onClick={() => r.author && onOpen(r.author.id)}
+                  className="font-medium hover:underline"
+                >
+                  {r.author ? (r.author.display_name ?? r.author.username) : 'Аноним'}
+                </button>
+                {r.author?.banned && <span className="text-xs text-[#f85149]">заблокирован</span>}
+                <button onClick={() => onGo(r.chat.id)} className="text-xs text-[#58a6ff] hover:underline">
+                  {r.chat.title ?? 'личный чат'}
+                </button>
+                <span className="text-xs text-[#64727f]">{fullDateTime(r.created_at)}</span>
+              </div>
+
+              <p className="mt-1 line-clamp-3 rounded-lg border-l-2 border-[#2a3340] bg-[#0e1116] px-3 py-1.5 text-sm">
+                {r.deleted ? (
+                  <span className="text-[#64727f] italic">сообщение уже удалено</span>
+                ) : (
+                  (r.body ?? r.attachment_name ?? 'без текста')
+                )}
+              </p>
+
+              <div className="mt-1.5 text-xs text-[#9aa7b4]">
+                {plural(r.count, 'жалоба', 'жалобы', 'жалоб')} ·{' '}
+                {r.reasons.map(reasonLabel).join(', ')}
+                {r.reporters.length > 0 && (
+                  <> · от {r.reporters.map((p) => `@${p.username}`).join(', ')}</>
+                )}
+              </div>
+              {r.notes.map((n, i) => (
+                <div key={i} className="mt-1 text-xs text-[#64727f]">
+                  «{n}»
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-2 flex flex-wrap gap-2 pl-11">
+            {!r.deleted && (
+              <button
+                disabled={busy === r.message_id}
+                onClick={() => act(r.message_id, true)}
+                className="rounded-lg border border-red-500/40 px-2.5 py-1 text-xs text-red-300 transition hover:bg-red-500/10 disabled:opacity-50"
+              >
+                Удалить сообщение
+              </button>
+            )}
+            <button
+              disabled={busy === r.message_id}
+              onClick={() => act(r.message_id, false)}
+              className="rounded-lg border border-[#2a3340] px-2.5 py-1 text-xs text-[#9aa7b4] transition hover:text-white disabled:opacity-50"
+            >
+              Всё в порядке
+            </button>
+          </div>
+        </div>
+      ))}
+    </>
+  )
+}
+
+/** Журнал: кто из админов что сделал. Пишется триггерами базы, руками не правится. */
+function AuditLog({ list, onOpen }: { list: AdminLogEntry[]; onOpen: (id: string) => void }) {
+  if (list.length === 0) return <Empty>Пока ничего не происходило.</Empty>
+
+  return (
+    <>
+      {list.map((e) => {
+        const look = actionLook(e.action)
+        return (
+          <div key={e.id} className="flex items-start gap-2.5 border-t border-[#1c2430] py-2 first:border-0">
+            <span className="mt-0.5 shrink-0" style={{ color: look.tone }}>
+              <Icon name={look.icon} size={15} />
+            </span>
+            <div className="min-w-0 flex-1 text-sm">
+              <span className="text-[#9aa7b4]">
+                {e.auto ? (
+                  <span className="text-[#64727f]">автоматика</span>
+                ) : e.actor ? (
+                  <button onClick={() => onOpen(e.actor!.id)} className="font-medium text-white hover:underline">
+                    {e.actor.display_name ?? e.actor.username}
+                  </button>
+                ) : (
+                  <span className="text-[#64727f]">служебный ключ</span>
+                )}{' '}
+                {look.text}
+                {e.target && (
+                  <>
+                    {' '}
+                    <button
+                      onClick={() => onOpen(e.target!.id)}
+                      className="font-medium text-white hover:underline"
+                    >
+                      {e.target.display_name ?? e.target.username}
+                    </button>
+                  </>
+                )}
+                {e.chat && <> «{e.chat.title ?? 'без названия'}»</>}
+                {e.details && <span className="text-[#64727f]"> · {e.details}</span>}
+              </span>
+            </div>
+            <span className="shrink-0 text-xs whitespace-nowrap text-[#64727f]">{fullDateTime(e.at)}</span>
+          </div>
+        )
+      })}
+    </>
+  )
+}
+
 function Card({
   icon,
   tone,
@@ -486,15 +676,21 @@ function Card({
 function Panel({
   title,
   icon,
+  tone,
   children,
 }: {
   title: string
   icon: IconName
+  /** цвет заголовка: им подсвечиваем панель, в которую стоит заглянуть */
+  tone?: string
   children: React.ReactNode
 }) {
   return (
     <section className="rounded-xl border border-[#2a3340] bg-[#161b22] p-4">
-      <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-[#9aa7b4]">
+      <h2
+        className="mb-3 flex items-center gap-2 text-sm font-semibold text-[#9aa7b4]"
+        style={tone ? { color: tone } : undefined}
+      >
         <Icon name={icon} size={15} />
         {title}
       </h2>

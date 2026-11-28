@@ -701,6 +701,176 @@ const run = async () => {
   check('…и админку в чатах вместе с ней', bannedRoles.length === 0, `осталось: ${bannedRoles.length}`)
   await rpc(admin.token, 'admin_set_ban', { uid_in: stranger.id, banned: false })
 
+  // ===== владелец выше главных админов =====
+  console.log('\n— Старшинство админов —')
+  // Корону выдаём служебным ключом: настоящая выдача — это и есть то, что мы проверяем.
+  // Триггер при этом сажает человека админом во все группы базы, поэтому ниже мы и корону,
+  // и лишние членства убираем сразу после проверок.
+  const crown = (uid, value) =>
+    fetch(`${URL}/rest/v1/profiles?id=eq.${uid}`, {
+      method: 'PATCH',
+      headers: SERVICE_H,
+      body: JSON.stringify({ is_super_admin: value }),
+    })
+
+  // запоминаем членства до короны: она рассадит обоих админами по всем группам, и это придётся откатить
+  const membersBeforeCrown = await get(
+    admin.token,
+    `conversation_members?select=*&user_id=in.(${stranger.id},${nosy.id})`,
+  )
+  await crown(stranger.id, true)
+  await crown(nosy.id, true)
+
+  const crownByDeputy = await tryRpc(stranger.token, 'admin_set_super', { uid_in: friend.id, value: true })
+  const friendStillPlain = await get(admin.token, `profiles?select=is_super_admin&id=eq.${friend.id}`)
+  check(
+    'корону раздаёт только владелец',
+    !crownByDeputy.ok && friendStillPlain[0]?.is_super_admin === false,
+    `статус ${crownByDeputy.status}`,
+  )
+
+  const banSuper = await tryRpc(stranger.token, 'admin_set_ban', { uid_in: nosy.id, banned: true })
+  check('главного админа не забанить другому админу', !banSuper.ok, `статус ${banSuper.status}`)
+
+  const touchOwner = await tryRpc(stranger.token, 'admin_set_ban', { uid_in: admin.id, banned: true })
+  check('владельца не трогает никто', !touchOwner.ok, `статус ${touchOwner.status}`)
+
+  await crown(nosy.id, false)
+  await rpc(admin.token, 'admin_set_ban', { uid_in: nosy.id, banned: true, reason_in: 'бан владельца' })
+  const liftOwnerBan = await tryRpc(stranger.token, 'admin_set_ban', { uid_in: nosy.id, banned: false })
+  const stillBanned = await get(admin.token, `user_moderation?select=banned_at&user_id=eq.${nosy.id}`)
+  check(
+    'бан владельца чужой админ не снимет',
+    !liftOwnerBan.ok && Boolean(stillBanned[0]?.banned_at),
+    `статус ${liftOwnerBan.status}`,
+  )
+  await rpc(admin.token, 'admin_set_ban', { uid_in: nosy.id, banned: false })
+  const ownerLifted = await get(admin.token, `user_moderation?select=banned_at&user_id=eq.${nosy.id}`)
+  check('а сам владелец снимает', ownerLifted[0]?.banned_at === null)
+
+  // ===== журнал действий =====
+  console.log('\n— Журнал действий —')
+  const logRows = await rpc(admin.token, 'admin_log_list', { limit_in: 300 })
+  const banned_entry = logRows.find((e) => e.action === 'ban' && e.target?.id === nosy.id)
+  check('журнал записал бан', Boolean(banned_entry), `строк в журнале: ${logRows.length}`)
+  check('…и помнит, кто его поставил', banned_entry?.actor?.id === admin.id, banned_entry?.actor?.username)
+  check('…и разбан тоже', logRows.some((e) => e.action === 'unban' && e.target?.id === nosy.id))
+  const crownEntry = logRows.find((e) => e.action === 'super_on' && e.target?.id === stranger.id)
+  check('журнал ловит правку в обход кнопок', Boolean(crownEntry) && crownEntry.actor === null)
+  const logDenied = await tryRpc(friend.token, 'admin_log_list', {})
+  check('журнал чужим не отдаётся', !logDenied.ok, `статус ${logDenied.status}`)
+
+  await crown(stranger.id, false)
+  // возвращаем членства ровно к тому, что было до короны: иначе тестовые люди
+  // остались бы админами в чужих чатах, а дальнейшие проверки прав поехали бы
+  await fetch(`${URL}/rest/v1/conversation_members?user_id=in.(${stranger.id},${nosy.id})`, {
+    method: 'DELETE',
+    headers: SERVICE_H,
+  })
+  if (membersBeforeCrown.length > 0) {
+    await fetch(`${URL}/rest/v1/conversation_members`, {
+      method: 'POST',
+      headers: SERVICE_H,
+      body: JSON.stringify(membersBeforeCrown),
+    })
+  }
+  const rolesBack = await get(
+    admin.token,
+    `conversation_members?select=conversation_id&user_id=in.(${stranger.id},${nosy.id})&role=eq.admin`,
+  )
+  check('после короны лишняя админка не остаётся', rolesBack.length === 0, `осталось: ${rolesBack.length}`)
+
+  // ===== жалобы на сообщения =====
+  console.log('\n— Жалобы —')
+  const badPost = await post(stranger.token, 'messages', {
+    conversation_id: gid,
+    sender_id: stranger.id,
+    body: 'сообщение для жалобы',
+  })
+  const badId = JSON.parse(badPost.body)[0].id
+
+  const reported = await tryRpc(friend.token, 'report_message', {
+    msg_in: badId,
+    reason_in: 'abuse',
+    note_in: 'грубит в группе',
+  })
+  check('жалоба на чужое сообщение уходит', reported.ok, `статус ${reported.status}`)
+
+  const selfReport = await tryRpc(stranger.token, 'report_message', { msg_in: badId, reason_in: 'spam' })
+  check('на свои сообщения не жалуются', !selfReport.ok, `статус ${selfReport.status}`)
+
+  await rpc(friend.token, 'report_message', { msg_in: badId, reason_in: 'spam' })
+  const reportRows = await get(admin.token, `message_reports?select=id,reason&message_id=eq.${badId}`)
+  check(
+    'повторная жалоба не плодит записи',
+    reportRows.length === 1 && reportRows[0].reason === 'spam',
+    `записей: ${reportRows.length}`,
+  )
+
+  const myReport = await get(friend.token, `message_reports?select=id&message_id=eq.${badId}`)
+  check('свою жалобу автор видит', myReport.length === 1)
+  const foreignReport = await get(nosy.token, `message_reports?select=id&message_id=eq.${badId}`)
+  check('чужие жалобы посторонним не видны', foreignReport.length === 0)
+
+  const reportList = await rpc(admin.token, 'admin_reports', { open_only: true })
+  const mineReport = reportList.find((r) => r.message_id === badId)
+  check('жалоба дошла до админ-панели', Boolean(mineReport) && mineReport.count === 1, `жалоб: ${reportList.length}`)
+  check('…с автором и чатом', mineReport?.author?.id === stranger.id && mineReport?.chat?.id === gid)
+  const reportsDenied = await tryRpc(friend.token, 'admin_reports', {})
+  check('список жалоб чужим закрыт', !reportsDenied.ok, `статус ${reportsDenied.status}`)
+
+  const closed = await rpc(admin.token, 'admin_resolve_report', {
+    msg_in: badId,
+    verdict_in: 'deleted',
+    delete_message: true,
+  })
+  const badAfter = await get(admin.token, `messages?select=deleted_at&id=eq.${badId}`)
+  check('админ закрывает жалобу и гасит сообщение', closed === 1 && Boolean(badAfter[0]?.deleted_at))
+  const openAfter = await rpc(admin.token, 'admin_reports', { open_only: true })
+  check('закрытая жалоба уходит из списка', !openAfter.some((r) => r.message_id === badId))
+  const lateReport = await tryRpc(nosy.token, 'report_message', { msg_in: badId, reason_in: 'spam' })
+  check('на удалённое сообщение не пожаловаться', !lateReport.ok, `статус ${lateReport.status}`)
+
+  // ===== пересылка =====
+  console.log('\n— Пересылка —')
+  const authorName = (await get(admin.token, `profiles?select=username&id=eq.${friend.id}`))[0]?.username
+  const srcPost = await post(friend.token, 'messages', {
+    conversation_id: gid,
+    sender_id: friend.id,
+    body: 'перешлите меня',
+  })
+  const srcId = JSON.parse(srcPost.body)[0].id
+
+  const fwdId = await rpc(stranger.token, 'forward_message', { msg_in: srcId, conv_in: dm })
+  const fwd = await get(
+    stranger.token,
+    `messages?select=body,sender_id,forward_from,forward_author,forward_chat&id=eq.${fwdId}`,
+  )
+  check('сообщение пересылается в другой чат', fwd[0]?.body === 'перешлите меня', `получено: ${fwd[0]?.body}`)
+  check('…и подписано первым автором', fwd[0]?.forward_author === authorName, `автор: ${fwd[0]?.forward_author}`)
+  const srcTitle = (await get(admin.token, `conversations?select=title&id=eq.${gid}`))[0]?.title
+  check('…с названием чата-источника', fwd[0]?.forward_chat === srcTitle, `чат: ${fwd[0]?.forward_chat}`)
+  check('…но отправителем числится тот, кто переслал', fwd[0]?.sender_id === stranger.id)
+
+  const again = await rpc(friend.token, 'forward_message', { msg_in: fwdId, conv_in: gid })
+  const chain = await get(friend.token, `messages?select=forward_author,forward_from&id=eq.${again}`)
+  check(
+    'цепочка пересылок не затирает первого автора',
+    chain[0]?.forward_author === authorName && chain[0]?.forward_from === srcId,
+    `автор: ${chain[0]?.forward_author}`,
+  )
+
+  const fwdStranger = await tryRpc(nosy.token, 'forward_message', { msg_in: srcId, conv_in: dm })
+  check('в чужой личный чат не переслать', !fwdStranger.ok, `статус ${fwdStranger.status}`)
+  const fwdDeleted = await tryRpc(friend.token, 'forward_message', { msg_in: badId, conv_in: dm })
+  check('удалённое сообщение не переслать', !fwdDeleted.ok, `статус ${fwdDeleted.status}`)
+  const fwdFakeFile = await tryRpc(stranger.token, 'forward_message', {
+    msg_in: srcId,
+    conv_in: dm,
+    path_in: `${gid}/подделка.png`,
+  })
+  check('чужой файл к пересылке не подсунуть', !fwdFakeFile.ok, `статус ${fwdFakeFile.status}`)
+
   const modList = await rpc(admin.token, 'admin_moderation')
   check('сводка модерации собирается', Array.isArray(modList?.banned) && Array.isArray(modList?.pinned))
   const modDenied = await tryRpc(friend.token, 'admin_moderation')
@@ -1368,6 +1538,12 @@ const run = async () => {
 
   const testChats = [gid, dm, chId, botDm].filter(Boolean).join(',')
   await fetch(`${URL}/rest/v1/conversations?id=in.(${testChats})`, { method: 'DELETE', headers: SH })
+  // строки журнала переживают удаление профиля (там on delete set null) — убираем их сами,
+  // иначе после каждого прогона в журнале оставались бы безымянные записи
+  const testPeople = [friend, stranger, nosy, newbie, guest].map((u) => u.id).join(',')
+  for (const field of ['target_user', 'actor']) {
+    await fetch(`${URL}/rest/v1/admin_log?${field}=in.(${testPeople})`, { method: 'DELETE', headers: SH })
+  }
   for (const u of [friend, stranger, nosy, newbie, guest]) {
     await fetch(`${URL}/auth/v1/admin/users/${u.id}`, { method: 'DELETE', headers: SH })
   }

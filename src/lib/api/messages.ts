@@ -1,7 +1,7 @@
 import { supabase } from '../supabase'
 import { LIMITS } from '../../config'
 import type { CapsuleBody, Message, SearchHit } from '../../types/db'
-import { removeAttachment, uploadAttachment } from './storage'
+import { copyAttachment, removeAttachment, uploadAttachment } from './storage'
 
 const SELECT = `*,
   sender:profiles!messages_sender_id_fkey(username, display_name, avatar_url, is_super_admin),
@@ -103,6 +103,40 @@ export async function sendCapsule(opts: {
   })
   if (error) throw error
   return getMessage(data as string)
+}
+
+/**
+ * Пересылка в другой чат. Подпись «переслано от…» ставит сама база:
+ * если бы её писал браузер, чужое авторство можно было бы подделать.
+ * Файл сначала копируем в папку нового чата и только потом зовём базу.
+ */
+export async function forwardMessage(message: Message, toConversationId: string): Promise<Message | null> {
+  let path: string | null = null
+  if (message.attachment_path) path = await copyAttachment(message.attachment_path, toConversationId)
+
+  const { data, error } = await supabase.rpc('forward_message', {
+    msg_in: message.id,
+    conv_in: toConversationId,
+    path_in: path,
+  })
+  if (error) {
+    // база отказала — копия файла больше не нужна, иначе она останется мусором в бакете
+    if (path) await removeAttachment(path)
+    throw error
+  }
+  return getMessage(data as string)
+}
+
+export type ReportReason = 'spam' | 'abuse' | 'profanity' | 'other'
+
+/** Жалоба на чужое сообщение. Повторная жалоба того же человека просто обновляет причину. */
+export async function reportMessage(messageId: string, reason: ReportReason, note?: string) {
+  const { error } = await supabase.rpc('report_message', {
+    msg_in: messageId,
+    reason_in: reason,
+    note_in: note?.trim() || null,
+  })
+  if (error) throw error
 }
 
 /** Закрепление: в группе — админам, в личном чате — любому участнику. */

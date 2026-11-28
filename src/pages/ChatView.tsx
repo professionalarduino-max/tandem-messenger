@@ -6,6 +6,7 @@ import { Avatar, AdminBadge } from '../components/Avatar'
 import { CapsuleBubble } from '../components/CapsuleBubble'
 import { CapsuleModal } from '../components/CapsuleModal'
 import { EmojiPicker } from '../components/EmojiPicker'
+import { ForwardModal } from '../components/ForwardModal'
 import { GroupSettingsModal } from '../components/GroupSettingsModal'
 import { Icon, type IconName } from '../components/Icon'
 import { Lightbox } from '../components/Lightbox'
@@ -15,20 +16,24 @@ import { MessageText } from '../components/MessageText'
 import { mentionsUser } from '../lib/mentions'
 import { PinnedBar } from '../components/PinnedBar'
 import { Reactions, ReactionPicker } from '../components/Reactions'
+import { ReportModal } from '../components/ReportModal'
 import { VoicePlayer } from '../components/VoicePlayer'
 import { getConversation, joinGroup, listMembers } from '../lib/api/conversations'
 import {
   deleteMessage,
   editMessage,
+  forwardMessage,
   getMessage,
   listMessages,
   listPinned,
   markRead,
   pinMessage,
+  reportMessage,
   searchMessages,
   sendCapsule,
   sendMessage,
   toggleReaction,
+  type ReportReason,
 } from '../lib/api/messages'
 import {
   subscribeToConversation,
@@ -64,6 +69,10 @@ export default function ChatView() {
   const [lightbox, setLightbox] = useState<{ url: string; name: string | null } | null>(null)
   const [settings, setSettings] = useState(false)
   const [capsule, setCapsule] = useState(false)
+  const [forwarding, setForwarding] = useState<Message | null>(null)
+  const [reporting, setReporting] = useState<Message | null>(null)
+  /** короткая подсказка под полем ввода: «переслано», «жалоба ушла» */
+  const [notice, setNotice] = useState<string | null>(null)
   const [emojiOpen, setEmojiOpen] = useState(false)
   const [caret, setCaret] = useState(0)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -120,6 +129,13 @@ export default function ChatView() {
       })
     })
   }, [])
+
+  // подсказка «переслано» живёт пару секунд и гаснет сама
+  useEffect(() => {
+    if (!notice) return
+    const t = window.setTimeout(() => setNotice(null), 2500)
+    return () => window.clearTimeout(t)
+  }, [notice])
 
   // ===== загрузка чата =====
   useEffect(() => {
@@ -401,6 +417,9 @@ export default function ChatView() {
       attachment_name: pickedFile?.name ?? null,
       duration_ms: voice?.durationMs ?? null,
       reply_to: replyTo?.id ?? null,
+      forward_from: null,
+      forward_author: null,
+      forward_chat: null,
       edited_at: null,
       deleted_at: null,
       pinned_at: null,
@@ -571,6 +590,21 @@ export default function ChatView() {
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err))
     }
+  }
+
+  /**
+   * Пересылка в другой чат. Если переслали сюда же — сообщение придёт по подписке,
+   * поэтому руками в список ничего не добавляем.
+   */
+  async function onForward(message: Message, toId: string) {
+    await forwardMessage(message, toId)
+    setNotice('Переслано')
+  }
+
+  async function onReport(message: Message, reason: ReportReason, note: string) {
+    await reportMessage(message.id, reason, note)
+    setReporting(null)
+    setNotice('Жалоба ушла главному админу')
   }
 
   async function startRecording() {
@@ -820,6 +854,9 @@ export default function ChatView() {
                   <div className="flex items-center gap-1 self-center opacity-0 transition group-hover:opacity-100">
                     {canReact && <ReactionPicker onPick={(emoji) => onToggleReaction(m.id, emoji)} />}
                     <IconBtn icon="reply" title="Ответить" onClick={() => setReplyTo(m)} />
+                    {m.kind !== 'capsule' && (
+                      <IconBtn icon="send" title="Переслать" onClick={() => setForwarding(m)} />
+                    )}
                     {canPin && (
                       <IconBtn
                         icon="pin"
@@ -862,6 +899,20 @@ export default function ChatView() {
                       )}
                       {m.sender?.is_super_admin && <AdminBadge />}
                     </button>
+                  )}
+
+                  {m.forward_author && !m.deleted_at && (
+                    <div
+                      className={`mb-1 flex items-center gap-1.5 text-xs ${
+                        mine ? 'text-white/70' : 'text-[#9aa7b4]'
+                      }`}
+                    >
+                      <Icon name="send" size={11} className="shrink-0" />
+                      <span className="truncate">
+                        переслано от @{m.forward_author}
+                        {m.forward_chat ? ` из «${m.forward_chat}»` : ''}
+                      </span>
+                    </div>
                   )}
 
                   {m.parent && !m.deleted_at && (
@@ -965,6 +1016,9 @@ export default function ChatView() {
                   <div className="flex items-center gap-1 self-center opacity-0 transition group-hover:opacity-100">
                     {canReact && <ReactionPicker onPick={(emoji) => onToggleReaction(m.id, emoji)} />}
                     <IconBtn icon="reply" title="Ответить" onClick={() => setReplyTo(m)} />
+                    {m.kind !== 'capsule' && (
+                      <IconBtn icon="send" title="Переслать" onClick={() => setForwarding(m)} />
+                    )}
                     {canPin && (
                       <IconBtn
                         icon="pin"
@@ -972,6 +1026,7 @@ export default function ChatView() {
                         onClick={() => onTogglePin(m)}
                       />
                     )}
+                    {!banned && <IconBtn icon="shield" title="Пожаловаться" onClick={() => setReporting(m)} />}
                     {isAdmin && <IconBtn icon="trash" title="Удалить" onClick={() => onDelete(m)} />}
                   </div>
                 )}
@@ -1023,6 +1078,11 @@ export default function ChatView() {
         )}
 
         {sendError && <p className="mb-2 text-sm text-red-300">{sendError}</p>}
+        {notice && (
+          <p className="mb-2 flex items-center gap-1.5 text-sm text-[#3fb950]">
+            <Icon name="check" size={14} /> {notice}
+          </p>
+        )}
         {censored && (
           <button
             onClick={() => setCensored(null)}
@@ -1210,6 +1270,23 @@ export default function ChatView() {
       )}
 
       {capsule && <CapsuleModal onClose={() => setCapsule(false)} onSend={sendTimeCapsule} />}
+
+      {forwarding && id && (
+        <ForwardModal
+          message={forwarding}
+          fromId={id}
+          onClose={() => setForwarding(null)}
+          onForward={(to) => onForward(forwarding, to)}
+        />
+      )}
+
+      {reporting && (
+        <ReportModal
+          message={reporting}
+          onClose={() => setReporting(null)}
+          onSend={(reason, note) => onReport(reporting, reason, note)}
+        />
+      )}
 
       {settings && publicChat && me && (
         <GroupSettingsModal

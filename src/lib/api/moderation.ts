@@ -1,10 +1,12 @@
 import { supabase } from '../supabase'
 import type {
+  AdminLogEntry,
   AdminModeration,
   IpBan,
   Moderation,
   MyStrikes,
   Profanity,
+  ReportRow,
   Strikes,
   UserIp,
 } from '../../types/db'
@@ -81,6 +83,34 @@ export async function getMyModeration(userId: string): Promise<Moderation | null
 /** Остался ли мут действующим прямо сейчас. */
 export function muteActive(m: Moderation | null | undefined) {
   return Boolean(m?.muted_until && new Date(m.muted_until).getTime() > Date.now())
+}
+
+/* ===== Журнал действий ===== */
+
+/** Кто, кого и когда наказал. Пишется триггерами, поэтому мимо журнала не пройти. */
+export async function getAdminLog(limit = 120): Promise<AdminLogEntry[]> {
+  const { data, error } = await supabase.rpc('admin_log_list', { limit_in: limit })
+  if (error) throw error
+  return (data ?? []) as AdminLogEntry[]
+}
+
+/* ===== Жалобы ===== */
+
+export async function getReports(openOnly = true): Promise<ReportRow[]> {
+  const { data, error } = await supabase.rpc('admin_reports', { open_only: openOnly })
+  if (error) throw error
+  return (data ?? []) as ReportRow[]
+}
+
+/** Закрывает все жалобы на сообщение разом. Возвращает, сколько их было. */
+export async function resolveReport(messageId: string, deleteMessage: boolean) {
+  const { data, error } = await supabase.rpc('admin_resolve_report', {
+    msg_in: messageId,
+    verdict_in: deleteMessage ? 'deleted' : 'ok',
+    delete_message: deleteMessage,
+  })
+  if (error) throw error
+  return (data ?? 0) as number
 }
 
 /* ===== Блокировка по IP ===== */

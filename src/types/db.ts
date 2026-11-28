@@ -165,6 +165,67 @@ export interface AdminModeration {
   invites: number
 }
 
+/** Короткая выжимка профиля для журналов и жалоб. */
+export interface PersonRef {
+  id: string
+  username: string
+  display_name: string | null
+  avatar_url?: string | null
+}
+
+/** Что именно сделал админ. Расшифровка названий живёт в lib/audit.ts. */
+export type AdminAction =
+  | 'ban'
+  | 'unban'
+  | 'mute'
+  | 'unmute'
+  | 'super_on'
+  | 'super_off'
+  | 'purge'
+  | 'strikes_reset'
+  | 'ip_ban'
+  | 'ip_unban'
+  | 'word_add'
+  | 'word_remove'
+  | 'pin'
+  | 'unpin'
+  | 'home'
+  | 'bot_on'
+  | 'bot_off'
+  | 'report_closed'
+
+/** Строка журнала действий админов. */
+export interface AdminLogEntry {
+  id: number
+  at: string
+  action: AdminAction | string
+  details: string | null
+  /** сработала автоматика (антимат), а не человек */
+  auto: boolean
+  actor: PersonRef | null
+  target: PersonRef | null
+  chat: { id: string; title: string | null; type: ConversationType } | null
+}
+
+/** Жалобы на одно сообщение, собранные в одну строку. */
+export interface ReportRow {
+  message_id: string
+  body: string | null
+  kind: Message['kind']
+  deleted: boolean
+  attachment_name: string | null
+  created_at: string
+  last_at: string
+  open: boolean
+  count: number
+  reasons: string[]
+  notes: string[]
+  verdict: string | null
+  author: (PersonRef & { banned: boolean | null }) | null
+  reporters: PersonRef[]
+  chat: { id: string; title: string | null; type: ConversationType }
+}
+
 /** Сводка админ-панели — то, что отдаёт admin_stats(). */
 export interface AdminStats {
   generated_at: string
@@ -234,6 +295,12 @@ export interface Message {
   attachment_name: string | null
   duration_ms: number | null
   reply_to: string | null
+  /** пересылка: id первого сообщения цепочки */
+  forward_from: string | null
+  /** @имя того, кто написал это первым */
+  forward_author: string | null
+  /** название чата, откуда переслали; у личных переписок пусто */
+  forward_chat: string | null
   edited_at: string | null
   deleted_at: string | null
   pinned_at: string | null

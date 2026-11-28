@@ -343,10 +343,98 @@ try {
   await page.locator('textarea').last().fill('')
   await page.keyboard.press('Escape')
 
+  // ===== пересылка сообщений =====
+  // Работаем только в своих одноразовых группах: писать в настоящие чаты проверка не должна.
+  const stamp = Date.now() % 100000
+  const srcName = `Пересылка ${stamp}`
+  const dstName = `Приёмник ${stamp}`
+
+  async function newGroup(title) {
+    await page.goto(BASE, { waitUntil: 'networkidle' })
+    await page.locator('button[title="Меню"]').first().click()
+    await page.locator('div[class*="z-[70]"]').getByRole('button', { name: /^Новая группа/ }).click()
+    await page.getByRole('heading', { name: 'Новая группа' }).waitFor({ timeout: 10000 })
+    // именно поле окна: первый input на странице — это поиск в боковой панели
+    await page.getByPlaceholder('Друзья').fill(title)
+    await page.getByRole('button', { name: 'Создать', exact: true }).click()
+    await page.waitForSelector('textarea', { timeout: 20000 })
+  }
+
+  async function dropGroup(title) {
+    await page.goto(BASE, { waitUntil: 'networkidle' })
+    await page.locator(`a[href*="/c/"]`, { hasText: title }).first().click()
+    await page.waitForSelector('textarea', { timeout: 20000 })
+    await page.locator('button[title="Настройки группы"]').first().click()
+    await page.getByRole('button', { name: /^Удалить группу$/ }).click()
+    await page.waitForURL((u) => !u.pathname.startsWith('/c/'), { timeout: 20000 }).catch(() => {})
+  }
+
+  await newGroup(dstName)
+  await newGroup(srcName)
+  await page.locator('textarea').last().fill('это сообщение сейчас перешлют')
+  await page.getByRole('button', { name: 'Отправить' }).click()
+  const bubble = page.locator('div.group', { hasText: 'это сообщение сейчас перешлют' }).first()
+  await bubble.waitFor({ timeout: 15000 })
+
+  await bubble.hover()
+  const fwdBtn = bubble.locator('button[title="Переслать"]').first()
+  // пока сообщение «в пути», кнопок у него нет — ждём, а не спрашиваем сразу
+  const fwdReady = await fwdBtn
+    .waitFor({ timeout: 15000 })
+    .then(() => true)
+    .catch(() => false)
+  if (fwdReady) ok('у сообщения есть кнопка «Переслать»')
+  else fail('кнопка «Переслать»')
+  await fwdBtn.click()
+
+  // в окне своя кнопка «Переслать», и такая же подпись висит на иконке в чате — работаем внутри окна
+  const fwdModal = page.locator('div[class*="z-50"]').last()
+  await fwdModal.getByRole('heading', { name: 'Переслать' }).waitFor({ timeout: 10000 })
+  await fwdModal.getByPlaceholder('Найти чат…').fill(dstName)
+  const target = fwdModal.locator('button', { hasText: dstName }).last()
+  await target.waitFor({ timeout: 10000 })
+  await target.click()
+  await fwdModal.getByRole('button', { name: /^Переслать/ }).click()
+  // окно закрывается само, когда база подтвердила пересылку
+  await fwdModal.waitFor({ state: 'detached', timeout: 20000 }).catch(() => {})
+  if ((await page.getByRole('heading', { name: 'Переслать' }).count()) > 0) {
+    fail('окно пересылки не закрылось', (await fwdModal.innerText().catch(() => '')).slice(0, 120))
+  }
+  ok('окно пересылки принимает выбор чата')
+
+  await page.goto(BASE, { waitUntil: 'networkidle' })
+  await page.locator(`a[href*="/c/"]`, { hasText: dstName }).first().click()
+  await page.waitForSelector('textarea', { timeout: 20000 })
+  const landed = page.locator('div.group', { hasText: 'это сообщение сейчас перешлют' }).first()
+  await landed.waitFor({ timeout: 20000 })
+  const landedText = (await landed.innerText()).replace(/\s+/g, ' ')
+  if (/переслано от @\S+/.test(landedText)) ok('в новом чате видно, от кого переслали', landedText.slice(0, 60))
+  else fail('подпись о пересылке', landedText.slice(0, 80))
+  if (landedText.includes(srcName)) ok('…и из какого чата')
+  else fail('название чата-источника', landedText.slice(0, 80))
+
+  await dropGroup(srcName)
+  await dropGroup(dstName)
+  const gone = await page.locator(`a[href*="/c/"]`, { hasText: `Пересылка ${stamp}` }).count()
+  if (gone === 0) ok('одноразовые группы убраны за собой')
+  else fail('группы остались', String(gone))
+
   // ===== сводка модерации в админке =====
   await page.goto(`${BASE}/admin`, { waitUntil: 'networkidle' })
   await page.getByText('Модерация и закрепления').waitFor({ timeout: 20000 })
   ok('в админ-панели есть сводка модерации')
+
+  // ===== жалобы и журнал действий =====
+  const reportsPanel = page.locator('section', { hasText: /^Жалобы/ }).first()
+  await reportsPanel.waitFor({ timeout: 20000 })
+  ok('в админ-панели появились «Жалобы»', (await reportsPanel.innerText()).split('\n')[0])
+
+  const logPanel = page.locator('section', { hasText: 'Журнал действий' }).first()
+  await logPanel.waitFor({ timeout: 20000 })
+  const logText = (await logPanel.innerText()).replace(/\s+/g, ' ')
+  if (/(заблокировал|разблокировал|снял|сделал|выдал|стёр|закрыл|открыл|добавил|убрал|назначил|обнулил|разобрал)/.test(logText))
+    ok('журнал действий показывает, кто что сделал', logText.slice(16, 90))
+  else fail('журнал пуст или не читается', logText.slice(0, 90))
 
   // ===== что нового =====
   await page.goto(`${BASE}/news`, { waitUntil: 'networkidle' })

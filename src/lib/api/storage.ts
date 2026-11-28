@@ -66,6 +66,19 @@ export async function uploadAttachment(
   return { path, name: file.name, mime: file.type || 'application/octet-stream', size: file.size }
 }
 
+/**
+ * Копия вложения в папку другого чата — нужна при пересылке.
+ * Ссылаться на исходный файл нельзя: доступ к нему проверяется по папке,
+ * и в личной переписке чужие его просто не откроют.
+ */
+export async function copyAttachment(path: string, toConversationId: string): Promise<string> {
+  const tail = path.split('/').pop() ?? `${crypto.randomUUID()}.bin`
+  const target = `${toConversationId}/${crypto.randomUUID()}.${safeExt(tail)}`
+  const { error } = await supabase.storage.from(ATTACHMENTS).copy(path, target)
+  if (error) throw error
+  return target
+}
+
 /** Удалить один файл вложения (при удалении сообщения). Ошибку не раздуваем. */
 export async function removeAttachment(path: string) {
   const { error } = await supabase.storage.from(ATTACHMENTS).remove([path])

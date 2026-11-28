@@ -234,7 +234,7 @@ export function GroupSettingsModal({
                   <button
                     type="button"
                     onClick={async () => {
-                      if (!confirm(`Удалить ${words.noun} со всеми сообщениями?`)) return
+                      if (!confirm(`Удалить ${words.accusative} со всеми сообщениями?`)) return
                       // сначала файлы: после удаления группы прав на них уже не будет
                       await removeConversationFiles(conversation.id)
                       await deleteConversation(conversation.id)
@@ -242,7 +242,7 @@ export function GroupSettingsModal({
                     }}
                     className="rounded-lg border border-red-500/30 py-2 text-sm text-red-300 hover:bg-red-500/10"
                   >
-                    Удалить {words.noun}
+                    Удалить {words.accusative}
                   </button>
                 )}
               </div>

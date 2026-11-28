@@ -18,6 +18,8 @@ export function chatWords(type: ConversationType | undefined | null) {
     noun: channel ? 'канал' : 'группа',
     /** «канала» / «группы» */
     genitive: channel ? 'канала' : 'группы',
+    /** «канал» / «группу» — для «удалить …» */
+    accusative: channel ? 'канал' : 'группу',
     /** «Подписчики» / «Участники» */
     membersTitle: channel ? 'Подписчики' : 'Участники',
     /** формы для plural(): «подписчик / подписчика / подписчиков» */
